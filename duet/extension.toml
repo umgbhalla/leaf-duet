@@ -1,0 +1,13 @@
+id = "duet"
+version = "0.1.0"
+author = "Duet"
+description = "Follow a local EPUB and timed narration. Uses Python 3, the local Duet index and a private socket for Rex controls."
+api = 1
+executable = "duet.py"
+
+[settings.width]
+type = "integer"
+default = 74
+min = 32
+max = 100
+description = "Maximum reading measure in columns."

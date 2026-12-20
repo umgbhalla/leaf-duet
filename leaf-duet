@@ -1,0 +1,244 @@
+#!/opt/homebrew/bin/python3
+"""Launch an independent, paused Rex reading session."""
+
+import argparse
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from duet.duet import HOME, clock
+from player import save
+
+LEAF = ROOT / ".local/bin/leaf"
+os.environ["PATH"] = (
+    str(Path.home() / ".local/bin")
+    + ":/opt/homebrew/bin:"
+    + os.environ.get("PATH", "/usr/bin:/bin")
+)
+
+
+def reader(token):
+    folder = HOME / token
+
+    def resize(*_):
+        tmp = folder / "dimensions"
+        tmp.write_text(json.dumps(list(os.get_terminal_size())))
+        tmp.replace(folder / "size")
+
+    signal.signal(signal.SIGWINCH, resize)
+    resize()
+    try:
+        return subprocess.call([LEAF, "duet", "--live", token])
+    finally:
+        (folder / "size").unlink(missing_ok=True)
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+
+
+def rex(*args):
+    return json.loads(subprocess.check_output(["rex", *args]))
+
+
+def show(session, block):
+    subprocess.run(
+        ["rex", "focus", "-s", session, block], check=True, stdout=subprocess.DEVNULL
+    )
+    apps = [
+        c
+        for c in rex("client", "ls", "--json")["clients"]
+        if c.get("info", {}).get("kind") == "app"
+        and c.get("connection_state") == "connected"
+    ]
+    if len(apps) == 1:
+        result = subprocess.run(
+            [
+                "rex",
+                "-C",
+                apps[0]["client_id"],
+                "do",
+                "session.select",
+                "session_id=" + session,
+            ],
+            stdout=subprocess.DEVNULL,
+            check=False,
+        )
+        if result.returncode == 0:
+            return
+    print("Select Thinking in Systems in the Rex sidebar.")
+
+
+def parse_time(value):
+    parts = value.split(":")
+    if len(parts) > 3:
+        raise argparse.ArgumentTypeError("Use seconds or h:mm:ss")
+    return sum(float(v) * 60**i for i, v in enumerate(reversed(parts)))
+
+
+def launch():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--at", type=parse_time, help="seconds or h:mm:ss, defaults to resume"
+    )
+    parser.add_argument(
+        "--layout",
+        choices=["side", "stacked"],
+        help="apply and remember the layout",
+    )
+    parser.add_argument(
+        "--bionic", choices=["off", "light", "strong"], help="remember word emphasis"
+    )
+    parser.add_argument(
+        "--background", action="store_true", help="leave the current Rex view in place"
+    )
+    parser.add_argument(
+        "--test",
+        action="store_true",
+        help="mute mpv and leave saved preferences untouched",
+    )
+    args = parser.parse_args()
+    if not LEAF.is_file():
+        sys.exit("Install Leaf core with ./setup first.")
+    if not (HOME / "book.json").is_file():
+        sys.exit("Build the local index with align.py first.")
+    book = json.loads((HOME / "book.json").read_text())
+    if not Path(book["audio"]).is_file():
+        sys.exit("The indexed recording has moved. Rebuild the index.")
+    if args.at is not None and not 0 <= args.at < book["duration"]:
+        sys.exit("Time outside this recording.")
+    config = HOME / "settings.json"
+    prefs = {
+        "layout": "side",
+        "bionic": "light",
+        "captions": True,
+        "detail": False,
+        "speed": 1.0,
+    }
+    if config.exists():
+        prefs.update(json.loads(config.read_text()))
+    if args.layout:
+        prefs["layout"] = args.layout
+    if args.bionic:
+        prefs["bionic"] = args.bionic
+    active = HOME / "session.json"
+    reuse = None
+    if not args.test and active.exists():
+        last = json.loads(active.read_text())
+        if (HOME / last["token"] / "view").is_socket() and subprocess.run(
+            ["rex", "block", "inspect", "-s", last["session"], last["block"], "--json"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode == 0:
+            options = {
+                k: v
+                for k, v in vars(args).items()
+                if k in ("layout", "bionic", "at") and v is not None
+            }
+            if options:
+                change = HOME / last["token"] / "change.json"
+                save(change, options)
+                for _ in range(60):
+                    if not change.exists():
+                        break
+                    time.sleep(0.05)
+                else:
+                    sys.exit("The active player did not apply the change.")
+            if not args.background:
+                show(last["session"], last["block"])
+            print("Returned to Duet.")
+            return
+        state = subprocess.run(
+            ["rex", "session", "inspect", last["session"], "--json"],
+            capture_output=True,
+            check=False,
+        )
+        if state.returncode == 0:
+            existing = json.loads(state.stdout)
+            if (
+                not existing.get("windows")
+                and existing.get("label") == "Thinking in Systems"
+            ):
+                reuse = last["session"]
+    if not args.test:
+        save(config, prefs)
+    start = args.at
+    if start is None:
+        resume = HOME / "resume.json"
+        data = json.loads(resume.read_text()) if resume.exists() else {}
+        start = data.get("t", 0) if data.get("audio") == book["audio"] else 0
+    if not 0 <= start <= book["duration"]:
+        sys.exit("Time outside this recording.")
+    token = secrets.token_hex(6)
+    folder = HOME / token
+    folder.mkdir(mode=0o700)
+    save(folder / "prefs.json", prefs)
+    label = "Duet test" if args.test else "Thinking in Systems"
+    viewer = ["--", sys.executable, ROOT / "leaf-duet", "--reader", token]
+    if reuse:
+        session = reuse
+        block = rex(
+            "window", "new", "-s", session, "Duet", "--json", "-c", ROOT, *viewer
+        )["block_ids"][0]
+    else:
+        result = rex("new", label, "--window", "Duet", "--json", "-c", ROOT, *viewer)
+        session = result["session_id"]
+        block = result["initial_windows"][0]["block_ids"][0]
+    side = prefs["layout"] == "side"
+    control = rex(
+        "split",
+        "-s",
+        session,
+        "-b",
+        block,
+        "--split=right" if side else "--split=below",
+        "--ratio",
+        "36" if side else "39",
+        "--label",
+        "Focus",
+        "--json",
+        "-c",
+        ROOT,
+        "--",
+        sys.executable,
+        ROOT / "player.py",
+        token,
+        session,
+        block,
+        str(start),
+        str(int(args.test)),
+    )
+    target = control["block_ids"][0]
+    (folder / "control").write_text(target)
+    for _ in range(100):
+        if (folder / "ready").exists():
+            break
+        time.sleep(0.05)
+    else:
+        sys.exit("Player did not start. Check the Rex session and mpv installation.")
+    if not args.test:
+        save(active, {"token": token, "session": session, "block": target})
+        if not args.background:
+            show(session, target)
+    print(f"Paused at {clock(start)} in {label}. Space plays in the focus pane.")
+    if args.test:
+        print(session, block, target)
+
+
+if __name__ == "__main__":
+    if (
+        len(sys.argv) == 3
+        and sys.argv[1] == "--reader"
+        and len(sys.argv[2]) == 12
+        and all(c in "0123456789abcdef" for c in sys.argv[2])
+    ):
+        sys.exit(reader(sys.argv[2]))
+    launch()
